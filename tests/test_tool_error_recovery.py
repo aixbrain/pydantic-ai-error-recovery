@@ -15,7 +15,15 @@ import httpx2
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, HookTimeoutError
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, RunCancelled, ToolFailed, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    ModelRetry,
+    RunCancelled,
+    ToolFailed,
+    ToolRetriesExceeded,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -235,6 +243,46 @@ async def test_sub_agent_cancellation_passes_through() -> None:
     assert [p.outcome for m in r.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)] == ['failed']
     assert 'sub-agent stopped' in str(r.output)
     assert 'RunCancelled' not in str(r.output)  # not our inform text
+
+
+async def test_exhausted_tool_retries_end_the_run() -> None:
+    # Core checks a tool's retry limit inside `wrap_tool_execute`. Recovering that error would let
+    # the model call the tool past its limit until another limit stops the run.
+    cap = ToolErrorRecovery(RecoveryPolicy(classify=_retry_everything))
+    calls = [0]
+
+    def always_wrong() -> str:
+        calls[0] += 1
+        raise ModelRetry('still wrong')
+
+    agent: Agent[None, str] = Agent(call_then_echo(max_calls=5), capabilities=[cap])
+    agent.tool_plain(name='do_thing', retries=1)(always_wrong)
+    with pytest.raises(ToolRetriesExceeded):
+        await agent.run('hi')
+    assert calls[0] == 2
+
+
+@pytest.mark.parametrize('parent_retries', [1, 0])
+async def test_sub_agent_exhausted_retries_inform(parent_retries: int) -> None:
+    # A sub-agent that gives up on its own tool, here one of the same name, is the delegating
+    # tool's failure, which recovery reports like any other. A parent at `retries=0` is already
+    # at its own limit, so only the differing limit tells the two apart.
+    def call_forever(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name='do_thing', args={})])
+
+    def child_wrong() -> str:
+        raise ModelRetry('child wrong')
+
+    child: Agent[None, str] = Agent(FunctionModel(call_forever))
+    child.tool_plain(name='do_thing', retries=1)(child_wrong)
+
+    async def delegate() -> str:
+        return (await child.run('go')).output
+
+    agent: Agent[None, str] = Agent(call_then_echo(), capabilities=[ToolErrorRecovery()])
+    agent.tool_plain(name='do_thing', retries=parent_retries)(delegate)
+    r = await agent.run('hi')
+    assert 'ToolRetriesExceeded' in str(r.output)
 
 
 async def test_sub_agent_usage_limit_informs() -> None:
