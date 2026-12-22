@@ -19,6 +19,7 @@ from pydantic_ai.exceptions import (
     SkipToolExecution,
     ToolFailed,
     ToolFailedError,
+    ToolRetriesExceeded,
     ToolRetryError,
 )
 from pydantic_ai.messages import ToolCallPart
@@ -43,6 +44,21 @@ _CONTROL_FLOW: tuple[type[BaseException], ...] = (
     ToolFailedError,
     RunCancelled,
 )
+
+
+def _is_own_retry_limit(ctx: RunContext[Any], call: ToolCallPart, exc: Exception) -> bool:
+    """Whether `exc` is core ending the run at this call's retry limit, which it checks inside `wrap_tool_execute`.
+
+    A sub-agent's `ToolRetriesExceeded` from inside the tool is the tool's failure and stays recoverable. The error
+    names no tool call, so a child tool with this tool's name and retry limit, raised while this call is at its own
+    limit, still reads as this call's.
+    """
+    return (
+        isinstance(exc, ToolRetriesExceeded)
+        and exc.tool_name == call.tool_name
+        and exc.max_retries == ctx.max_retries
+        and ctx.retry >= ctx.max_retries
+    )
 
 
 @dataclass
@@ -96,6 +112,8 @@ class ToolErrorRecovery(AbstractCapability[AgentDepsT]):
             except _CONTROL_FLOW:
                 raise  # never intercept control flow, whatever the classifier says
             except Exception as exc:  # the recovery boundary
+                if _is_own_retry_limit(ctx, call, exc):
+                    raise
                 with self._chain_callable_bug('classify', call, exc):
                     outcome = await self.policy.run_classify(ctx, call, exc)
                 # The cap of the verdict that governs this attempt, or the attempts already made when a

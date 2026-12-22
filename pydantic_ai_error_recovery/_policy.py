@@ -47,7 +47,7 @@ def make_default_classify(
     *,
     transient: tuple[type[BaseException], ...] = DEFAULT_TRANSIENT_TYPES,
     bugs: tuple[type[BaseException], ...] = DEFAULT_BUG_TYPES,
-) -> RecoveryClassifier:
+) -> Callable[[RunContext[Any], ToolCallPart, BaseException], RecoveryOutcome]:
     """Build a conservative classifier: bugs propagate, transient errors retry, deadlines and the rest inform.
 
     The default transient set covers refused connections plus httpx connect and pool
@@ -70,7 +70,7 @@ def make_default_classify(
     return classify
 
 
-default_classify: RecoveryClassifier = make_default_classify()
+default_classify = make_default_classify()
 
 
 def takes_ctx(func: Callable[..., object]) -> bool:

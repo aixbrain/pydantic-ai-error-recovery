@@ -57,7 +57,7 @@ def classify(ctx: RunContext[Any], call: ToolCallPart, error: BaseException) -> 
 **Notes:**
 - You can classify on a tool's name and other properties of the tool call, on the exception type, or both.
 - The `ctx: RunContext` parameter is included for cases in which your classification logic additionally depends on the run context.
-- To not interfere with existing error handling, the following exceptions from the Pydantic AI control flow are never classified: `SkipToolExecution`, `CallDeferred`, `ApprovalRequired`, `ModelRetry`, `ToolRetryError`, `ToolFailed`, `ToolFailedError`, and a sub-agent's `RunCancelled`, which Pydantic AI reports to the model itself for a call the model made.
+- To not interfere with existing error handling, the following exceptions from the Pydantic AI control flow are never classified: `SkipToolExecution`, `CallDeferred`, `ApprovalRequired`, `ModelRetry`, `ToolRetryError`, `ToolFailed`, `ToolFailedError`, a sub-agent's `RunCancelled`, which Pydantic AI reports to the model itself for a call the model made, and the `ToolRetriesExceeded` that ends the run once a tool used up its own retries.
 - Special care must be taken when classifying an exception which is a subclass, be careful about the order of `isinstance(...)` calls, or use `type(...) is` instead.
 - The `inform` text and the `fallback` value are produced after every `after_tool_execute` hook and outside innermost wrappers such as `ToolGuardrail`, so result screening does not see them. Only expose exception text (`expose_message`, `include_traceback`, `format_error`) you trust to reach the model.
 - Pydantic AI Harness's `ReportToolErrors` wraps the toolset, so it handles a tool's exception before `ToolErrorRecovery` sees it, whatever the order of capabilities. Combine the two only with a narrow `ReportToolErrors(exceptions=...)` that leaves the types you classify to `ToolErrorRecovery`.
@@ -75,6 +75,20 @@ def classify(ctx: RunContext[Any], call: ToolCallPart, error: BaseException) -> 
     if isinstance(error, DEFAULT_TRANSIENT_TYPES):
         return RecoveryOutcome.retry(3)
     return RecoveryOutcome.inform()
+```
+
+A tool marked idempotent or read-only with Pydantic AI's `ToolAnnotations` can also be retried after a request was sent, since repeating it has no further effect. MCP tools get these annotations from their server, so rely on them only for servers you trust:
+
+```python
+import httpx
+from pydantic_ai_error_recovery import RecoveryOutcome, default_classify
+
+
+def classify(ctx: RunContext[Any], call: ToolCallPart, error: BaseException) -> RecoveryOutcome | None:
+    annotations = ctx.tools[call.tool_name].annotations
+    if annotations and (annotations.idempotent or annotations.read_only) and isinstance(error, httpx.ReadTimeout):
+        return RecoveryOutcome.retry(3)
+    return default_classify(ctx, call, error)
 ```
 
 The classification function is the key piece required to construct your own RecoveryPolicy via `RecoveryPolicy(classify=classify)`. A fully custom example could look like this:
